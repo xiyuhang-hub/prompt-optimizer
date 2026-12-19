@@ -179,14 +179,26 @@ def _video_slot_hits(text, rules, video_context=True):
 # 处置：机检项（R1–R8 / R13）只作用于**指令文本**；材料区不参与机检。
 # 只剥离开合标记明确的材料区；识别不到就整段照评并给警告，不猜。
 
-_MATERIAL_PAIR = re.compile(
+_MATERIAL_BLOCK = re.compile(
     r"【[^】]{0,24}(?:开始|如下|内容|原文|材料|初稿|草稿)[^】]{0,12}】"
     r"(.*?)"
-    r"【[^】]{0,24}(?:结束|完|以上)[^】]{0,12}】", re.S)
-_FENCE = re.compile(r"```.*?```", re.S)
+    r"【[^】]{0,24}(?:结束|完|以上)[^】]{0,12}】"
+    r"|```.*?```", re.S)
 _MATERIAL_HINT = re.compile(
     r"(贴在下面|粘贴如下|粘贴进来|附在下面|原文如下|材料如下|"
     r"这是我.{0,20}(?:初稿|草稿|原文|摘要))", re.M)
+_TRANSLATE_BELOW = re.compile(
+    r"^(?:(?:please\s+)?translate\b[^\n]{0,160}\b(?:below|following)\b"
+    r"|(?:请)?(?:把|将)?(?:下文|以下|下面|下方)[^\n]{0,40}(?:翻译|译成|译为)"
+    r"|(?:请)?翻译(?:下文|以下|下面|下方))", re.I)
+
+
+def _translation_intro(text):
+    """首段明确要求翻译下文时，仅用该段判域，未标界的正文仍照常计分。"""
+    parts = re.split(r"\r?\n[ \t]*\r?\n", text.strip(), maxsplit=1)
+    if len(parts) == 2 and _TRANSLATE_BELOW.match(parts[0]):
+        return parts[0]
+    return None
 
 
 def strip_material(text):
@@ -194,13 +206,17 @@ def strip_material(text):
 
     状态：'none' 无材料 / 'stripped' 已剥离 / 'hint_only' 疑似有材料但无围栏（未剥离）
     """
-    blocks = _MATERIAL_PAIR.findall(text) + _FENCE.findall(text)
+    # 按原文中的区间移除整个材料块，避免同名指令被替换或空材料切碎正文。
+    blocks = []
+
+    def collect(match):
+        blocks.append(match.group(1) if match.group(1) is not None else match.group(0))
+        return " "
+
+    core = _MATERIAL_BLOCK.sub(collect, text)
     if blocks:
-        core = text
-        for b in blocks:
-            core = core.replace(b, " ")
         return core, "\n".join(blocks), "stripped"
-    if _MATERIAL_HINT.search(text):
+    if _MATERIAL_HINT.search(text) or _translation_intro(text):
         return text, "", "hint_only"
     return text, "", "none"
 
@@ -231,7 +247,7 @@ def _raw_signals(text, rules):
     """
     verb = _one_pattern(
         rules, "gen_verb_raw",
-        r'剪辑|混剪|合成|做成|生成|绘制|设计|创作|画|剪|做|来[个张段幅]|出[个张段幅]')
+        r'剪辑|混剪|合成|做成|制作|生成|绘制|设计|创作|画|剪|做|来[个张段幅]|出[个张段幅]')
     # [裸「图」兜底移除 2026-09-10] fallback 与 yaml 同步：去掉行末 `图(?=…|$)`，
     #   它误伤以「图」结尾的普通名词（思维导图 / 流程图 / 示意图）。
     img = _one_pattern(rules, "img_noun_raw",
@@ -321,6 +337,9 @@ def detect_domain(text, rules):
     # [材料区剥离 2026-09-08] 领域判定只看指令，不看粘进来的材料。
     # 否则材料里的「6k-8k」会命中图片画质词 `8k`，把一条通用类提示词判成 image（实测 R11）。
     text, _material, _mstat = strip_material(text)
+    translation = _translation_intro(text)
+    if translation:
+        text = translation
 
     # [修复 2026-09-09 · DoD 5f] code 域优先入口。
     # 起因：rubric_rules.yaml 的顶层键里压根没有 code_markers，
@@ -334,6 +353,16 @@ def detect_domain(text, rules):
             code_hits.append(m.group(0))
     if code_hits:
         return "code", ("高" if len(code_hits) >= 2 else "中"), code_hits
+
+    # “给这段6秒视频做一张封面”中的视频和时长描述的是素材。
+    # 只移除句首的素材短语，后续的制作、转换和规格仍按原规则判定。
+    text = re.sub(
+        r'^\s*(?:(?:请|帮我|麻烦)\s*)*(?:给|为)\s*'
+        r'[^，。！？；,.!?;\r\n]*?(?:视频|影片|短片|宣传片|成片|vlog)\s*'
+        r'(?=(?:做|制作|生成|绘制|设计|创作|画)\s*'
+        r'(?:(?:[一两几]|\d+)?\s*[张幅个]\s*)?封面)',
+        '', text, flags=re.IGNORECASE,
+    )
 
     # [域判定 v2 缺口 3] 先判断视频产物/动作语境。时长正则在
     # generation_markers、video_markers、video_slots 三处均可能出现，
@@ -400,6 +429,8 @@ def detect_domain(text, rules):
         drawing = re.search(pattern, text)
         if drawing:
             return "image", "低（视觉动词兜底）", [drawing.group(0), "明确绘画请求；可用 --domain 覆盖"]
+        if translation:
+            return "general", "中", ["首段明确要求翻译下文，按首段判域"]
         return "general", "低", ["未命中可靠领域信号；目标模态未确定，请确认或用 --domain 覆盖"]
 
     # 区分 image / video
@@ -606,6 +637,10 @@ def score_half(pending):
 
 
 def comparison(domain, before, after, rules, pending=None):
+    if not isinstance(before, str) or not before.strip():
+        raise ValueError("before 必须是非空文本")
+    if not isinstance(after, str) or is_placeholder_after(after):
+        raise ValueError("after 为空或仅含注释，请提供实际改稿")
     _, mb, maximum, _ = score_machine(before, domain, rules)
     _, ma, _, _ = score_machine(after, domain, rules)
     rows, hb, ha = [], 0, 0
@@ -853,7 +888,7 @@ def score_machine(text, domain, rules):
         slots = rules.get(slot_key, {}) or {}
         hit_slots, miss_slots = [], []
         for slot_name, words in slots.items():
-            if _count_hits(text, words):
+            if any(re.search(str(pattern), text, re.IGNORECASE) for pattern in words):
                 hit_slots.append(slot_name)
             else:
                 miss_slots.append(slot_name)
@@ -939,6 +974,10 @@ def render_report(path, domain, confidence, evidence, before, after, rules, meta
         f"  - 判定依据：{', '.join(str(e) for e in evidence) or '—'}",
         "  - 覆盖方式：若判定有误，用 `--domain image|video|general|code` 重跑",
     ]
+    for label, detail in (("原稿", d_before), ("改稿", d_after)):
+        for item in detail:
+            if item["key"] == "MAT":
+                lines.append(f"- {label}材料区：{item['note']}")
     if drift:
         lines.extend([
             f"- ⚠️ **领域漂移**：优化前判定为 `{b_domain}`（把握度 {b_confidence}），"
@@ -1234,7 +1273,7 @@ def load_filled(path):
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError("评分 JSON 顶层必须为对象")
-    if "items" in data:
+    if "items" in data and not isinstance(data["items"], dict):
         return {data.get("case_id", "single"): data}
     return data
 

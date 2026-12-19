@@ -111,7 +111,6 @@ format_markers:
   - csv
   - 表格
   - 分点
-  - 分\d+点
   - 小标题
   - 二级标题
   -  bullet
@@ -143,6 +142,7 @@ format_markers:
 #   但字面词表认不出结构清单——实测 R01b 明确列了 7 个必写部分，R1 仍判 0，判据落空。
 #   ⚠ 仍属"照观察到的实例补"，须换样本验证后才能宣称有效。
 format_regex:
+  - '分\s*\d+\s*点'
   # ★ 触发器刻意**不含裸「要」**——实测误报：「小组作业后天要交了，我负责的部分做完了」
   #   被「要…部分」命中。汉语「要」过于高频（要交/我要/不要），只保留情态明确的要求动词。
   - '(?:必须|须|需要|需|应当|应|包含|包括|涵盖|分为|分成)[^。；\n]{0,10}(?:部分|节|模块|板块|章节)'
@@ -504,7 +504,12 @@ generation_conflict_dims:
 code_markers:                    # 命中即判 code；与生成类互斥，优先于一切
   - '脚本'
   - '写个?程序|写个?代码|写函数|写个?函数'
-  - '\b(?:Python|JavaScript|TypeScript|Java|Golang|Rust|C\+\+|C#|Shell|Bash|PowerShell|SQL|PHP|Ruby|Swift|Kotlin)\b'
+  # 英文标识符边界允许紧邻中文，也适用于 C++、C# 的非字母结尾。
+  - '(?<![A-Za-z0-9_])(?:Python|JavaScript|TypeScript|Java|Golang|Rust|C\+\+|C#|Shell|Bash|PowerShell|SQL|PHP|Ruby|Swift|Kotlin)(?![A-Za-z0-9_])'
+  # 英文工程请求需要任务动作与产物同时出现，避免仅因提到 crawler 就判为代码。
+  - '\b(?:build|implement|make|write|create)\s+(?:(?:a|an|the|web|simple|basic)\s+)*(?:crawler|scraper)\b'
+  - '\b(?:fix|debug|refactor|diagnose)\b[^.!?\n]{0,100}(?:\bcallback\b|\.py\b|\btraceback\b)'
+  - '\bTraceback \(most recent call last\)'
   - '命令行|终端|terminal|pip install|npm |yarn |git '
   - 'debug|调试|重构|编译|报错|堆栈|单元测试'
   - '正则(?:表达式)?|API ?接口|数据库表|爬虫'
@@ -520,7 +525,7 @@ code_markers:                    # 命中即判 code；与生成类互斥，优�
 gen_verb_raw:
   # [域判定 v2 缺口 1/4] 长词放前，避免「剪辑」只命中「剪」；
   # 「做成」用于保留转换方向，供 raw 双名词消歧。
-  - '剪辑|混剪|合成|做成|生成|绘制|设计|创作|画|剪|做|来[个张段幅]|出[个张段幅]'
+  - '剪辑|混剪|合成|做成|制作|生成|绘制|设计|创作|画|剪|做|来[个张段幅]|出[个张段幅]'
 # [裸「图」兜底移除 2026-09-10 · xi 裁定「裸图残留现在修」]
 # 原末段 `|图(?=[，。、；\s]|$)` 的**行末 $** 会误伤所有以「图」结尾的普通名词：
 #   思维导图 / 流程图 / 示意图 / 结构图 / 规划图 / 路线图（实测「做个思维导图」→ image）。

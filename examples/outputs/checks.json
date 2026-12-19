@@ -1,0 +1,10 @@
+{
+  "weekly": {
+    "lines": 2,
+    "contains": ["57 ms", "42 ms", "未统计"],
+    "excludes": ["12,000"]
+  },
+  "release": {
+    "json_equals": {"version": "v2.1", "errors": null}
+  }
+}

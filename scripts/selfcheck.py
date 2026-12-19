@@ -49,6 +49,26 @@ DOMAIN_CASES = [
     ("一个人在咖啡馆看书", "general"),
     ("帮我画一只猫，写 Python 代码", "code"),
     ("帮我画一段猫走路的视频", "video"),
+    ("给视频做一张封面图", "image"),
+    ("为宣传片设计一张封面，不放文字", "image"),
+    ("请为这段6秒视频制作一张封面图，画幅为4:5", "image"),
+    ("给这段视频的封面图做一个6秒动画", "video"),
+    ("把封面图做成6秒视频", "video"),
+    ("给视频做一张封面图，再把封面图做成6秒视频", "video"),
+    ("请用Python实现一个函数", "code"),
+    ("用C++实现一个队列", "code"),
+    ("Build a web crawler for the public documentation.", "code"),
+    ("Fix a callback in `gui.py`.", "code"),
+    ("Explain what a web crawler does.", "general"),
+    ("为 web crawler 讲座做一张海报", "image"),
+    ("整理 JavaScripted 产品的简介", "general"),
+    ("请写个脚本。\n【材料开始】脚本【材料结束】", "code"),
+    ("请做一张海报。\n【材料开始】【材料结束】", "image"),
+    ("只翻译原文。\n【材料开始】请用Python实现一个函数。【材料结束】", "general"),
+    ("Translate the guide below into English. Keep all headings.\n\n用脚本生成视频。", "general"),
+    ("请把下文译成中文。\n\nGenerate a 4K video.", "general"),
+    ("Translate the following example into Python.\n\n输入一个整数。", "code"),
+    ("请把照片做成视频。\n\n时长 30 秒。", "video"),
 ]
 RULES = p.load_rules()
 
@@ -106,6 +126,41 @@ for index, (text, expected) in enumerate(DOMAIN_CASES, 1):
 
 
 class ScoringTests(unittest.TestCase):
+    def test_unfenced_translation_warns(self):
+        text = "Translate the text below into English.\n\n请做个6秒视频。"
+        self.assertEqual(p.strip_material(text), (text, "", "hint_only"))
+        report = p.render_report("draft", "general", "中", [], text, text, RULES)
+        self.assertIn("未找到围栏", report)
+
+    def test_material_boundaries(self):
+        source = "只输出 JSON。\n【材料开始】JSON【材料结束】\n不要解释。"
+        self.assertEqual(p.score_machine(source, "general", RULES)[0]["R1"]["score"], 10)
+        core, material, status = p.strip_material(
+            "按原文概括。\n【材料开始】JSON```Python```【材料结束】\n"
+            "另附 ```CSV``` 和【原文开始】不要编造【原文结束】")
+        self.assertEqual(status, "stripped")
+        for part in ("JSON", "Python", "CSV", "不要编造"):
+            self.assertNotIn(part, core)
+            self.assertEqual(material.count(part), 1)
+        self.assertIn("按原文概括", core)
+
+    def test_material_label_does_not_count_as_instruction(self):
+        text = "翻译以下内容。【Python脚本开始】输出 JSON【Python脚本结束】"
+        self.assertEqual(p.detect_domain(text, RULES)[0], "general")
+        self.assertEqual(p.score_machine(text, "general", RULES)[0]["R1"]["score"], 0)
+
+    def test_numeric_format_marker(self):
+        items = p.score_machine("分7点写出观点", "general", RULES)[0]
+        self.assertEqual(items["R1"]["score"], 10)
+
+    def test_video_numeric_slots(self):
+        for source in ("做一段6秒视频，1080p", "2min 视频 720p", "6s 视频 1080p"):
+            with self.subTest(source=source):
+                detail = p.score_machine(source, "video", RULES)[-1]
+                slots = next(row for row in detail if row["key"] == "R13")
+                self.assertEqual(set(slots["hits"]), {"时长", "分辨率画质"})
+                self.assertEqual(slots["score"], 5.3)
+
     def test_full_denominators(self):
         for domain, maximum in (("general", 113), ("code", 113), ("image", 103), ("video", 103)):
             data = full_review(domain)
@@ -271,6 +326,104 @@ class CLITests(unittest.TestCase):
         result = self.cli("--before", path, "--after", path, "--emit-pending", "--out", out)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((out / "pending_half.json").exists())
+
+    def test_single_placeholder_rejected(self):
+        path = self.directory / "draft.txt"
+        path.write_text("只输出表格", encoding="utf-8")
+        after = self.directory / "after.txt"
+        for value in ("  ", "# 尚未生成"):
+            after.write_text(value, encoding="utf-8")
+            result = self.cli("--before", path, "--after", after)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn("Prompt Lint Report", result.stdout)
+
+    def test_review_rejects_invalid_text(self):
+        path = self.directory / "review.json"
+        review = full_review()
+        review["before_text"] = None
+        path.write_text(json.dumps(review), encoding="utf-8")
+        result = self.cli("--llm-report", path)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_review_for_case_named_items(self):
+        path = self.directory / "scores.json"
+        data = {"items": p.build_pending("items", "general", "a", "b")}
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(p.load_filled(path), data)
+
+
+class OutputTests(unittest.TestCase):
+    def run_checks(self, rules, before, after):
+        with tempfile.TemporaryDirectory() as temp:
+            args = []
+            for key, value in (("checks", rules), ("before", before), ("after", after)):
+                path = Path(temp) / (key + ".json")
+                path.write_text(value if isinstance(value, str) else json.dumps(value),
+                                encoding="utf-8-sig")
+                args.extend(["--" + key, str(path)])
+            return subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts/check_outputs.py"),
+                                   *args, "--json"], capture_output=True, text=True, encoding="utf-8")
+
+    def test_paired_improvement(self):
+        rules = {"r": {"contains": ["37 ms", "{id}"], "excludes": ["估计"], "lines": 2}}
+        run = self.run_checks(rules, {"r": "估计 37 ms"}, {"r": "{id}\n37 ms\n"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual((result["before_passed"], result["after_passed"]), (0, 1))
+        self.assertEqual(len(result["cases"]["r"]["before"]), 3)
+        self.assertEqual(result["cases"]["r"]["after"], [])
+
+    def test_literal_equality_keeps_whitespace(self):
+        run = self.run_checks({"r": {"equals": "abc"}}, {"r": "abc"}, {"r": "abc\n"})
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(json.loads(run.stdout)["cases"]["r"]["regressions"], ["equals"])
+
+    def test_exact_json_numbers(self):
+        rules = '{"r":{"json_equals":{"value":0.1234567890123456789}}}'
+        run = self.run_checks(rules, {"r": '{"value":0.1234567890123456788}'},
+                             {"r": '{"value":0.1234567890123456789}'})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["before_passed"], 0)
+
+    def test_example(self):
+        path = ROOT / "examples/outputs"
+        run = self.run_checks(*[(path / (name + ".json")).read_text(encoding="utf-8")
+                                for name in ("checks", "before", "after")])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        data = json.loads(run.stdout)
+        self.assertEqual((data["before_passed"], data["after_passed"]), (0, 2))
+
+    def test_regression_within_failed_case(self):
+        rules = {"r": {"contains": ["one", "two"]}}
+        run = self.run_checks(rules, {"r": "one"}, {"r": "two"})
+        self.assertEqual(run.returncode, 1)
+        case = json.loads(run.stdout)["cases"]["r"]
+        self.assertIn("one", case["regressions"][0])
+        self.assertIn("two", case["fixed"][0])
+
+    def test_json_equality(self):
+        rules = {"r": {"json_equals": {"x": [1], "y": None}}}
+        good = {"r": '{"y":null, "x": [1]}'}
+        for bad in ('{"x":[true],"y":null}', '{"x":[2],"x":[1],"y":null}',
+                    '{"x":[1],"y":null,"z":1}', 'not JSON', '{"x":[NaN],"y":null}'):
+            with self.subTest(bad=bad):
+                run = self.run_checks(rules, {"r": bad}, good)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout)["before_passed"], 0)
+
+    def test_invalid_inputs(self):
+        ok = {"r": "text"}
+        for rules in ({}, {"r": {}}, {"r": {"exclude": ["x"]}}, {"r": {"lines": True}},
+                      {"r": {"contains": ""}}, {"r": {"contains": [""]}}):
+            with self.subTest(rules=rules):
+                self.assertEqual(self.run_checks(rules, ok, ok).returncode, 2)
+        for bad in ({}, {"r": None}, {"r": " "}, {"x": "text"}, {"r": "x", "extra": "y"},
+                    '{"r":"text","r":"text"}'):
+            with self.subTest(data=bad):
+                run = self.run_checks({"r": {"equals": "text"}}, ok, bad)
+                self.assertEqual(run.returncode, 2)
+                self.assertNotIn("Traceback", run.stderr)
 
 
 class PackageTests(unittest.TestCase):
